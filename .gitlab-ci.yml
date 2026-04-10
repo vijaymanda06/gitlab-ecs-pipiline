@@ -1,0 +1,63 @@
+# .gitlab-ci.yml
+stages:
+  - build
+  - deploy
+
+variables:
+  IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+
+# ─── STAGE 1: Build & Push to ECR ────────────────────────────────────
+build:
+  stage: build
+  image: docker:24
+  services:
+    - docker:24-dind
+  before_script:
+    - apk add --no-cache aws-cli
+    - aws ecr get-login-password --region $AWS_DEFAULT_REGION | 
+        docker login --username AWS --password-stdin $ECR_REGISTRY
+  script:
+    - docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG ./app
+    - docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+    - docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG 
+               $ECR_REGISTRY/$ECR_REPOSITORY:latest
+    - docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+  only:
+    - main
+
+# ─── STAGE 2: Deploy to ECS Fargate ──────────────────────────────────
+deploy:
+  stage: deploy
+  image:
+    name: amazon/aws-cli
+    entrypoint: [""]
+  script:
+    # Get current task definition
+    - aws ecs describe-task-definition 
+        --task-definition $ECS_TASK_DEFINITION 
+        --query taskDefinition > task-def.json
+    # Update image in task definition
+    - |
+      NEW_TASK=$(cat task-def.json | python3 -c "
+      import json, sys
+      td = json.load(sys.stdin)
+      td['containerDefinitions'][0]['image'] = '${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}'
+      for key in ['taskDefinitionArn','revision','status','requiresAttributes',
+                  'compatibilities','registeredAt','registeredBy']:
+        td.pop(key, None)
+      print(json.dumps(td))
+      ")
+    - echo "$NEW_TASK" > new-task-def.json
+    # Register new task definition revision
+    - aws ecs register-task-definition --cli-input-json file://new-task-def.json
+    # Update ECS service to use new task definition
+    - aws ecs update-service 
+        --cluster $ECS_CLUSTER 
+        --service $ECS_SERVICE 
+        --task-definition $ECS_TASK_DEFINITION 
+        --force-new-deployment
+    - echo "✅ Deployed image $IMAGE_TAG to ECS service $ECS_SERVICE"
+  only:
+    - main
+  needs:
+    - build
